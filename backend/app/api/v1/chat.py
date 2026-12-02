@@ -69,6 +69,14 @@ def _to_file_schema(f: UploadedFileModel) -> UploadedFileSummarySchema:
 
 @router.get("/model")
 async def get_chat_model(current_user=Depends(get_current_user)):
+    import os
+    if settings.GEMINI_API_KEY:
+        return {"provider": "Google Gemini", "model": settings.AI_MODEL_NAME, "available": True}
+    if settings.LLM_API_KEY:
+        return {"provider": "Cloud LLM", "model": settings.LLM_MODEL, "available": True}
+    if os.environ.get("VERCEL"):
+        return {"provider": "GENESIS Autonomous Engine", "model": "sentinel-deterministic-v1", "available": True}
+
     available = False
     try:
         async with httpx.AsyncClient(timeout=3) as client:

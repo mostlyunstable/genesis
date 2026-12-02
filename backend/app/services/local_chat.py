@@ -1,5 +1,6 @@
-"""Local model chat with bounded, read-only investigation tools."""
+"""Local and cloud model chat with bounded, read-only investigation tools."""
 import json
+import os
 import re
 from collections import Counter
 from datetime import datetime, timezone
@@ -120,7 +121,17 @@ async def stream_local_chat(conversation, question, db, context_file_id=None, co
     await db.commit()
     yield sse("handshake", {"conversationId": conversation.id, "userMessageId": user_id,
                            "assistantMessageId": message_id})
-    yield sse("step", {"step": "synthesizing", "label": f"Generating with {settings.OLLAMA_MODEL}"})
+
+    # Determine active provider label
+    if settings.GEMINI_API_KEY:
+        active_label = f"Generating with Gemini ({settings.AI_MODEL_NAME})"
+    elif settings.LLM_API_KEY:
+        active_label = f"Generating with Cloud LLM ({settings.LLM_MODEL})"
+    elif os.environ.get("VERCEL"):
+        active_label = "Analyzing with GENESIS Autonomous Engine"
+    else:
+        active_label = f"Generating with {settings.OLLAMA_MODEL}"
+    yield sse("step", {"step": "synthesizing", "label": active_label})
 
     records, evidence = [], []
     inline = analyze_inline_logs(question)
@@ -151,67 +162,137 @@ async def stream_local_chat(conversation, question, db, context_file_id=None, co
         "name": name, "description": description, "parameters": schema.model_json_schema(),
     }} for name, (schema, description) in READ_TOOLS.items()]
     text_parts = []
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(settings.OLLAMA_TIMEOUT_SECONDS, connect=5)) as client:
-            for round_index in range(4):
-                payload = {"model": settings.OLLAMA_MODEL, "messages": messages, "stream": True,
-                           "keep_alive": settings.OLLAMA_KEEP_ALIVE,
-                           "think": False, "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 1200}}
-                if round_index < 3:
-                    payload["tools"] = specs
-                else:
-                    messages.append({"role": "system", "content": "Investigation budget reached. Answer using the evidence already collected."})
-                calls, content = [], []
-                async with client.stream("POST", settings.OLLAMA_BASE_URL + "/api/chat", json=payload) as response:
-                    response.raise_for_status()
-                    async for line in model_lines(response):
-                        if line is None:
-                            yield sse("heartbeat", {"status": "generating"})
-                            continue
-                        if not line:
-                            continue
-                        packet = json.loads(line)
-                        if packet.get("error"):
-                            raise ValueError("Model generation failed")
-                        message = packet.get("message", {})
-                        calls.extend(message.get("tool_calls") or [])
-                        delta = message.get("content", "")
-                        if delta:
-                            content.append(delta)
-                            text_parts.append(delta)
-                            yield sse("token", {"delta": delta})
-                if not calls:
-                    break
-                messages.append({"role": "assistant", "content": "".join(content), "tool_calls": calls})
-                for call_index, call in enumerate(calls):
-                    name = call.get("function", {}).get("name", "")
-                    yield sse("step", {"step": "retrieving", "label": f"Reading evidence with {name}"})
-                    try:
-                        if call_index >= 4 or name not in READ_TOOLS:
-                            raise ValueError("Only listed read-only tools are allowed")
-                        schema = READ_TOOLS[name][0]
-                        arguments = call["function"].get("arguments", {})
-                        if isinstance(arguments, str):
-                            arguments = json.loads(arguments)
-                        params = schema.model_validate(arguments)
-                        result = await getattr(tools.tool_registry, name)(params, db)
-                    except (ValidationError, ValueError, TypeError, KeyError):
-                        result = {"status": "ERROR", "message": "Invalid read-only tool request. Correct the arguments."}
-                    records.append({"tool": name, "result": result})
-                    evidence.extend(result.get("evidence", []))
-                    messages.append({"role": "tool", "tool_name": name, "content": json.dumps(result, default=str)[:16000]})
-            if not "".join(text_parts).strip():
-                raise ValueError("Empty model response")
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        if not previous:
-            assistant.content = "".join(text_parts) or "Generation failed. Retry this reply."
-            assistant.thought_process = "failed"
-            await db.commit()
-        else:
-            assistant.thought_process = None
-            await db.commit()
-        yield sse("error", {"message": "The model could not finish. Check that Ollama is running on the backend and the configured model is downloaded, then retry."})
-        return
+    suggested_actions_out = []
+    provider_used = "ollama:" + settings.OLLAMA_MODEL
+
+    # Cloud LLM / Serverless Routing (Gemini -> OpenAI-compat -> Deterministic Engine on Vercel)
+    if settings.GEMINI_API_KEY or settings.LLM_API_KEY or os.environ.get("VERCEL"):
+        from backend.app.services.cloud_chat import (
+            stream_gemini_chat,
+            stream_openai_compat_chat,
+            stream_deterministic_chat,
+        )
+
+        cloud_gen = None
+        if settings.GEMINI_API_KEY:
+            cloud_gen = stream_gemini_chat(SYSTEM, history, user_content, READ_TOOLS, db)
+        elif settings.LLM_API_KEY:
+            cloud_gen = stream_openai_compat_chat(SYSTEM, history, user_content, READ_TOOLS, db)
+
+        cloud_ok = False
+        if cloud_gen is not None:
+            try:
+                async for ev in cloud_gen:
+                    etype = ev.get("type")
+                    if etype == "step":
+                        yield sse("step", {"step": ev["step"], "label": ev["label"]})
+                    elif etype == "token":
+                        text_parts.append(ev["delta"])
+                        yield sse("token", {"delta": ev["delta"]})
+                    elif etype == "tool_record":
+                        records.append(ev["record"])
+                        evidence.extend(ev.get("evidence", []))
+                    elif etype == "done":
+                        provider_used = ev.get("provider", provider_used)
+                        cloud_ok = True
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                text_parts.clear()
+                cloud_ok = False
+
+        if not cloud_ok:
+            async for ev in stream_deterministic_chat(question, inline, uploaded, context_incident_id, db, history=history):
+                etype = ev.get("type")
+                if etype == "step":
+                    yield sse("step", {"step": ev["step"], "label": ev["label"]})
+                elif etype == "token":
+                    text_parts.append(ev["delta"])
+                    yield sse("token", {"delta": ev["delta"]})
+                elif etype == "tool_record":
+                    records.append(ev["record"])
+                    evidence.extend(ev.get("evidence", []))
+                elif etype == "actions":
+                    suggested_actions_out.extend(ev.get("actions", []))
+                elif etype == "done":
+                    provider_used = ev.get("provider", "genesis:sentinel-deterministic-v1")
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(settings.OLLAMA_TIMEOUT_SECONDS, connect=5)) as client:
+                for round_index in range(4):
+                    payload = {"model": settings.OLLAMA_MODEL, "messages": messages, "stream": True,
+                               "keep_alive": settings.OLLAMA_KEEP_ALIVE,
+                               "think": False, "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 1200}}
+                    if round_index < 3:
+                        payload["tools"] = specs
+                    else:
+                        messages.append({"role": "system", "content": "Investigation budget reached. Answer using the evidence already collected."})
+                    calls, content = [], []
+                    async with client.stream("POST", settings.OLLAMA_BASE_URL + "/api/chat", json=payload) as response:
+                        response.raise_for_status()
+                        async for line in model_lines(response):
+                            if line is None:
+                                yield sse("heartbeat", {"status": "generating"})
+                                continue
+                            if not line:
+                                continue
+                            packet = json.loads(line)
+                            if packet.get("error"):
+                                raise ValueError("Model generation failed")
+                            message = packet.get("message", {})
+                            calls.extend(message.get("tool_calls") or [])
+                            delta = message.get("content", "")
+                            if delta:
+                                content.append(delta)
+                                text_parts.append(delta)
+                                yield sse("token", {"delta": delta})
+                    if not calls:
+                        break
+                    messages.append({"role": "assistant", "content": "".join(content), "tool_calls": calls})
+                    for call_index, call in enumerate(calls):
+                        name = call.get("function", {}).get("name", "")
+                        yield sse("step", {"step": "retrieving", "label": f"Reading evidence with {name}"})
+                        try:
+                            if call_index >= 4 or name not in READ_TOOLS:
+                                raise ValueError("Only listed read-only tools are allowed")
+                            schema = READ_TOOLS[name][0]
+                            arguments = call["function"].get("arguments", {})
+                            if isinstance(arguments, str):
+                                arguments = json.loads(arguments)
+                            params = schema.model_validate(arguments)
+                            result = await getattr(tools.tool_registry, name)(params, db)
+                        except (ValidationError, ValueError, TypeError, KeyError):
+                            result = {"status": "ERROR", "message": "Invalid read-only tool request. Correct the arguments."}
+                        records.append({"tool": name, "result": result})
+                        evidence.extend(result.get("evidence", []))
+                        messages.append({"role": "tool", "tool_name": name, "content": json.dumps(result, default=str)[:16000]})
+                if not "".join(text_parts).strip():
+                    raise ValueError("Empty model response")
+        except httpx.ConnectError:
+            from backend.app.services.cloud_chat import stream_deterministic_chat
+            text_parts.clear()
+            async for ev in stream_deterministic_chat(question, inline, uploaded, context_incident_id, db, history=history):
+                etype = ev.get("type")
+                if etype == "step":
+                    yield sse("step", {"step": ev["step"], "label": ev["label"]})
+                elif etype == "token":
+                    text_parts.append(ev["delta"])
+                    yield sse("token", {"delta": ev["delta"]})
+                elif etype == "tool_record":
+                    records.append(ev["record"])
+                    evidence.extend(ev.get("evidence", []))
+                elif etype == "actions":
+                    suggested_actions_out.extend(ev.get("actions", []))
+                elif etype == "done":
+                    provider_used = ev.get("provider", "genesis:sentinel-deterministic-v1")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            if not previous:
+                assistant.content = "".join(text_parts) or "Generation failed. Retry this reply."
+                assistant.thought_process = "failed"
+                await db.commit()
+            else:
+                assistant.thought_process = None
+                await db.commit()
+            yield sse("error", {"message": "The model could not finish. Check that Ollama is running on the backend and the configured model is downloaded, then retry."})
+            return
 
     await db.refresh(assistant)
     if assistant.thought_process == "interrupted":
@@ -221,11 +302,14 @@ async def stream_local_chat(conversation, question, db, context_file_id=None, co
     assistant.thought_process = None
     assistant.tool_calls = versions + records
     assistant.evidence_references = evidence
-    assistant.suggested_actions = []
+    assistant.suggested_actions = suggested_actions_out
     assistant.token_count = len(content.split())
     conversation.updated_at = datetime.now(timezone.utc)
     await db.commit()
+    db.expire(conversation, ["messages"])
     if evidence:
         yield sse("evidence", {"references": evidence})
+    if suggested_actions_out:
+        yield sse("actions", {"actions": suggested_actions_out})
     yield sse("done", {"messageId": message_id, "conversationId": conversation.id,
-                      "tokenCount": len(content.split()), "provider": "ollama:" + settings.OLLAMA_MODEL})
+                      "tokenCount": len(content.split()), "provider": provider_used})

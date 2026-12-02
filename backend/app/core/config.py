@@ -51,9 +51,16 @@ class Settings(BaseSettings):
     # AI / LLM Configuration
     GEMINI_API_KEY: str | None = None
     AI_MODEL_NAME: str = "gemini-2.5-flash"
+    LLM_API_KEY: str | None = None
+    LLM_BASE_URL: str = "https://api.groq.com/openai/v1"
+    LLM_MODEL: str = "llama-3.3-70b-versatile"
 
     @model_validator(mode="after")
-    def require_production_secrets(self):
+    def configure_serverless_and_secrets(self):
+        # On Vercel serverless functions, the app directory is read-only; /tmp is writable.
+        if os.environ.get("VERCEL") and self.DATABASE_URL == "sqlite+aiosqlite:///./sentinel.db":
+            self.DATABASE_URL = "sqlite+aiosqlite:////tmp/sentinel.db"
+
         if not self.DEMO_MODE:
             if len(self.JWT_SECRET) < 32 or self.JWT_SECRET.startswith("sentinel_"):
                 raise ValueError("Set a unique JWT_SECRET of at least 32 characters in production.")

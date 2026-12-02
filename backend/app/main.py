@@ -1,5 +1,6 @@
+import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Response, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
@@ -9,11 +10,24 @@ from backend.app.db.session import async_session_factory
 from backend.app.services.queue import job_worker
 from backend.app.api.v1.router import api_router
 
+_db_initialized = False
+_db_init_lock = asyncio.Lock()
+
+
+async def _ensure_db_initialized():
+    global _db_initialized
+    if _db_initialized:
+        return
+    async with _db_init_lock:
+        if not _db_initialized:
+            await init_db()
+            _db_initialized = True
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: Initialize DB schema & initial seed data
-    await init_db()
+    await _ensure_db_initialized()
     await job_worker.start()
     yield
     # Shutdown: Stop worker gracefully
@@ -28,6 +42,12 @@ app = FastAPI(
     redoc_url="/redoc",
     lifespan=lifespan
 )
+
+
+@app.middleware("http")
+async def ensure_serverless_db_init(request: Request, call_next):
+    await _ensure_db_initialized()
+    return await call_next(request)
 
 # CORS middleware for React/Vite frontends
 app.add_middleware(

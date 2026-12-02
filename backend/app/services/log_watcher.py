@@ -29,15 +29,23 @@ class LogWatcherService:
         processed_dir: str = "data/processed",
         quarantine_dir: str = "data/quarantine"
     ):
+        if os.environ.get("VERCEL") and incoming_dir.startswith("data/"):
+            base = "/tmp/genesis_data"
+            incoming_dir = os.path.join(base, "incoming")
+            processed_dir = os.path.join(base, "processed")
+            quarantine_dir = os.path.join(base, "quarantine")
         self.incoming_dir = incoming_dir
         self.processed_dir = processed_dir
         self.quarantine_dir = quarantine_dir
         self._ensure_directories()
 
     def _ensure_directories(self):
-        os.makedirs(self.incoming_dir, exist_ok=True)
-        os.makedirs(self.processed_dir, exist_ok=True)
-        os.makedirs(self.quarantine_dir, exist_ok=True)
+        try:
+            os.makedirs(self.incoming_dir, exist_ok=True)
+            os.makedirs(self.processed_dir, exist_ok=True)
+            os.makedirs(self.quarantine_dir, exist_ok=True)
+        except OSError as e:
+            logger.warning(f"Could not create log watcher directories: {e}")
 
     async def scan_and_ingest(self, db: AsyncSession) -> Dict[str, Any]:
         """

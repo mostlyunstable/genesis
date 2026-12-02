@@ -1,5 +1,6 @@
-backend/
-data/
+backend/tests/
+backend/.venv/
+backend/__pycache__/
 tests/
 docs/
 scratch/

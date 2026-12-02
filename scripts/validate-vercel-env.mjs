@@ -1,15 +1,13 @@
 import { pathToFileURL } from 'node:url';
 
 export function validateBackendOrigin(raw) {
+  // Empty VITE_API_BASE_URL is valid: frontend uses the built-in Vercel Python backend (/api/v1)
   if (!raw?.trim()) {
-    throw new Error(
-      'Set VITE_API_BASE_URL in Vercel to your hosted FastAPI HTTPS origin before deploying. ' +
-      'The FastAPI/Ollama backend currently needs a public server. See docs/VERCEL_DEPLOYMENT.md.'
-    );
+    return '';
   }
   let url;
   try { url = new URL(raw.trim()); }
-  catch { throw new Error('VITE_API_BASE_URL must be a complete HTTPS origin, such as https://api.your-domain.com.'); }
+  catch { throw new Error('VITE_API_BASE_URL must be a complete HTTPS origin, such as https://api.your-domain.com, or left empty to use the built-in Vercel API.'); }
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   const parts = host.split('.').map(Number);
   const privateIpv4 = parts.length === 4 && parts.every(Number.isInteger) && (
